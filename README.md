@@ -1,16 +1,20 @@
 # md2pdf
 
-Минималистичный self-hosted конвертер Markdown → PDF с красивой типографикой.
+Минималистичный self-hosted конвертер документов: MD, Word (DOCX) и PDF.
 
 ![Stack](https://img.shields.io/badge/FastAPI-009688?style=flat&logo=fastapi&logoColor=white)
 ![Stack](https://img.shields.io/badge/WeasyPrint-blue?style=flat)
+![Stack](https://img.shields.io/badge/PyMuPDF-green?style=flat)
 ![Stack](https://img.shields.io/badge/Docker-2496ED?style=flat&logo=docker&logoColor=white)
 
 ## Возможности
 
-- Drag-and-drop загрузка `.md` файлов
+- **MD → PDF** — Markdown в красивый PDF с типографикой
+- **DOCX → PDF** — Word-документы в PDF
+- **PDF → DOCX** — PDF в редактируемый Word
+- **PDF → MD** — PDF в Markdown с распознаванием заголовков
+- Drag-and-drop загрузка файлов
 - Пакетная конвертация нескольких файлов
-- Красивая типографика: заголовки, таблицы, блоки кода, цитаты
 - Поддержка кириллицы из коробки
 - Одностраничный UI, один контейнер
 
@@ -47,6 +51,15 @@ docker compose up -d --build
 2. Добавить домен, например `pdf.example.com`
 3. Dokploy автоматически настроит Traefik + Let's Encrypt
 
+## API
+
+| Endpoint | Метод | Параметры | Описание |
+|----------|-------|-----------|----------|
+| `/convert?to=pdf` | POST | `file` (.md или .docx) | Конвертация в PDF |
+| `/convert?to=docx` | POST | `file` (.pdf) | Конвертация PDF в Word |
+| `/convert?to=md` | POST | `file` (.pdf) | Конвертация PDF в Markdown |
+| `/health` | GET | — | Health check |
+
 ## Структура
 
 ```
@@ -57,6 +70,14 @@ md2pdf/
 ├── requirements.txt
 └── .dockerignore
 ```
+
+## Зависимости
+
+- **WeasyPrint** — рендеринг HTML → PDF
+- **mammoth** — конвертация DOCX → HTML
+- **PyMuPDF** — чтение и извлечение данных из PDF
+- **python-docx** — создание DOCX-файлов
+- **markdown** — парсинг Markdown
 
 ## Кастомизация стилей PDF
 

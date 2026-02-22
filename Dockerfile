@@ -1,6 +1,6 @@
 FROM python:3.12-slim
 
-# weasyprint system deps + cyrillic fonts
+# weasyprint system deps + cyrillic fonts + build tools for PyMuPDF
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libpango-1.0-0 libpangocairo-1.0-0 libpangoft2-1.0-0 \
     libgdk-pixbuf-2.0-0 libffi-dev libcairo2 \

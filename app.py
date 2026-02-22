@@ -1,9 +1,11 @@
-import os
-import tempfile
+import io
 import markdown
-from fastapi import FastAPI, UploadFile, File, HTTPException
+import mammoth
+import fitz  # PyMuPDF
+from docx import Document
+from docx.shared import Pt, RGBColor
+from fastapi import FastAPI, UploadFile, File, HTTPException, Query
 from fastapi.responses import HTMLResponse, Response
-from fastapi.staticfiles import StaticFiles
 from weasyprint import HTML
 
 app = FastAPI(title="md2pdf")
@@ -101,12 +103,14 @@ blockquote {
 """
 
 
+# ── conversion functions ──────────────────────────────────
+
 def md_to_pdf_bytes(md_text: str) -> bytes:
     html_body = markdown.markdown(
         md_text,
         extensions=["tables", "fenced_code", "nl2br", "sane_lists", "smarty"],
     )
-    html_body = html_body.replace("[ ]", "☐").replace("[x]", "☑")
+    html_body = html_body.replace("[ ]", "\u2610").replace("[x]", "\u2611")
 
     full = f"""<!DOCTYPE html>
 <html lang="ru">
@@ -114,6 +118,109 @@ def md_to_pdf_bytes(md_text: str) -> bytes:
 <body>{html_body}</body></html>"""
 
     return HTML(string=full).write_pdf()
+
+
+def docx_to_pdf_bytes(docx_bytes: bytes) -> bytes:
+    result = mammoth.convert_to_html(io.BytesIO(docx_bytes))
+    html_body = result.value
+
+    full = f"""<!DOCTYPE html>
+<html lang="ru">
+<head><meta charset="utf-8"><style>{CSS}</style></head>
+<body>{html_body}</body></html>"""
+
+    return HTML(string=full).write_pdf()
+
+
+def pdf_to_docx_bytes(pdf_bytes: bytes) -> bytes:
+    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    word_doc = Document()
+
+    for page_num in range(len(doc)):
+        page = doc[page_num]
+        blocks = page.get_text("dict", flags=fitz.TEXT_PRESERVE_WHITESPACE)["blocks"]
+
+        for block in blocks:
+            if block["type"] != 0:
+                continue
+            for line in block["lines"]:
+                spans = line["spans"]
+                if not spans:
+                    continue
+                text = "".join(s["text"] for s in spans).strip()
+                if not text:
+                    continue
+
+                max_size = max(s["size"] for s in spans)
+                is_bold = all(s["flags"] & 16 for s in spans)
+
+                if max_size >= 18:
+                    word_doc.add_heading(text, level=1)
+                elif max_size >= 14 and is_bold:
+                    word_doc.add_heading(text, level=2)
+                elif max_size >= 12 and is_bold:
+                    word_doc.add_heading(text, level=3)
+                else:
+                    p = word_doc.add_paragraph()
+                    for span in spans:
+                        run = p.add_run(span["text"])
+                        run.font.size = Pt(span["size"] * 0.75)
+                        if span["flags"] & 16:
+                            run.bold = True
+                        if span["flags"] & 2:
+                            run.italic = True
+                        color = span.get("color", 0)
+                        if color and color != 0:
+                            r = (color >> 16) & 0xFF
+                            g = (color >> 8) & 0xFF
+                            b = color & 0xFF
+                            if (r, g, b) != (0, 0, 0):
+                                run.font.color.rgb = RGBColor(r, g, b)
+
+        if page_num < len(doc) - 1:
+            word_doc.add_page_break()
+
+    buf = io.BytesIO()
+    word_doc.save(buf)
+    return buf.getvalue()
+
+
+def pdf_to_md_text(pdf_bytes: bytes) -> str:
+    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    md_parts = []
+
+    for page in doc:
+        blocks = page.get_text("dict", flags=fitz.TEXT_PRESERVE_WHITESPACE)["blocks"]
+        page_lines = []
+
+        for block in blocks:
+            if block["type"] != 0:
+                continue
+            for line in block["lines"]:
+                spans = line["spans"]
+                if not spans:
+                    continue
+                text = "".join(s["text"] for s in spans).strip()
+                if not text:
+                    continue
+
+                max_size = max(s["size"] for s in spans)
+                is_bold = all(s["flags"] & 16 for s in spans)
+
+                if max_size >= 18:
+                    page_lines.append(f"# {text}")
+                elif max_size >= 14 and is_bold:
+                    page_lines.append(f"## {text}")
+                elif max_size >= 12 and is_bold:
+                    page_lines.append(f"### {text}")
+                elif is_bold:
+                    page_lines.append(f"**{text}**")
+                else:
+                    page_lines.append(text)
+
+        md_parts.append("\n\n".join(page_lines))
+
+    return "\n\n---\n\n".join(md_parts)
 
 
 # ── routes ──────────────────────────────────────────────
@@ -124,24 +231,48 @@ async def index():
 
 
 @app.post("/convert")
-async def convert(file: UploadFile = File(...)):
-    if not file.filename.lower().endswith(".md"):
-        raise HTTPException(400, "Only .md files are accepted")
-
+async def convert(file: UploadFile = File(...), to: str = Query("pdf")):
+    fname = file.filename.lower()
     content = await file.read()
-    try:
-        md_text = content.decode("utf-8")
-    except UnicodeDecodeError:
-        raise HTTPException(400, "File must be UTF-8 encoded")
+    base_name = file.filename.rsplit(".", 1)[0]
 
-    pdf_bytes = md_to_pdf_bytes(md_text)
-    out_name = file.filename.rsplit(".", 1)[0] + ".pdf"
+    if fname.endswith(".md") and to == "pdf":
+        try:
+            md_text = content.decode("utf-8")
+        except UnicodeDecodeError:
+            raise HTTPException(400, "File must be UTF-8 encoded")
+        pdf = md_to_pdf_bytes(md_text)
+        return Response(
+            content=pdf,
+            media_type="application/pdf",
+            headers={"Content-Disposition": f'attachment; filename="{base_name}.pdf"'},
+        )
 
-    return Response(
-        content=pdf_bytes,
-        media_type="application/pdf",
-        headers={"Content-Disposition": f'attachment; filename="{out_name}"'},
-    )
+    if fname.endswith(".docx") and to == "pdf":
+        pdf = docx_to_pdf_bytes(content)
+        return Response(
+            content=pdf,
+            media_type="application/pdf",
+            headers={"Content-Disposition": f'attachment; filename="{base_name}.pdf"'},
+        )
+
+    if fname.endswith(".pdf") and to == "docx":
+        docx = pdf_to_docx_bytes(content)
+        return Response(
+            content=docx,
+            media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            headers={"Content-Disposition": f'attachment; filename="{base_name}.docx"'},
+        )
+
+    if fname.endswith(".pdf") and to == "md":
+        md = pdf_to_md_text(content)
+        return Response(
+            content=md.encode("utf-8"),
+            media_type="text/markdown; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{base_name}.md"'},
+        )
+
+    raise HTTPException(400, f"Unsupported conversion: .{fname.rsplit('.', 1)[-1]} \u2192 .{to}")
 
 
 @app.get("/health")
@@ -156,7 +287,7 @@ FRONTEND_HTML = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>md → pdf</title>
+<title>md2pdf — конвертер файлов</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600&family=Outfit:wght@300;500;700&display=swap" rel="stylesheet">
 <style>
@@ -230,7 +361,41 @@ body::before {
   color: var(--text2);
   font-size: 15px;
   font-weight: 300;
-  margin-bottom: 32px;
+  margin-bottom: 24px;
+}
+
+/* mode selector */
+.modes {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 24px;
+  flex-wrap: wrap;
+}
+.mode {
+  flex: 1;
+  min-width: 0;
+  padding: 10px 6px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--text2);
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 11px;
+  font-weight: 400;
+  cursor: pointer;
+  transition: all .2s;
+  text-align: center;
+  white-space: nowrap;
+}
+.mode:hover {
+  border-color: var(--accent);
+  color: var(--text);
+}
+.mode.active {
+  background: var(--accent-glow);
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
 }
 
 /* drop zone */
@@ -349,8 +514,15 @@ body::before {
 <body>
 <div class="card">
   <div class="logo">md2pdf</div>
-  <div class="title">Markdown → PDF</div>
-  <div class="subtitle">Загрузите .md файлы — получите красивые PDF</div>
+  <div class="title">Конвертер файлов</div>
+  <div class="subtitle">MD, Word, PDF — конвертируйте между форматами</div>
+
+  <div class="modes">
+    <button class="mode active" data-mode="md-pdf">MD → PDF</button>
+    <button class="mode" data-mode="docx-pdf">DOCX → PDF</button>
+    <button class="mode" data-mode="pdf-docx">PDF → DOCX</button>
+    <button class="mode" data-mode="pdf-md">PDF → MD</button>
+  </div>
 
   <div class="dropzone" id="dropzone">
     <input type="file" id="fileInput" accept=".md" multiple>
@@ -369,7 +541,7 @@ body::before {
 
   <button class="btn" id="convertBtn" disabled>Конвертировать</button>
   <div class="status" id="status"></div>
-  <div class="footer">weasyprint · self-hosted</div>
+  <div class="footer">weasyprint · PyMuPDF · mammoth · self-hosted</div>
 </div>
 
 <script>
@@ -378,12 +550,38 @@ const fileInput = document.getElementById('fileInput');
 const fileList = document.getElementById('fileList');
 const convertBtn = document.getElementById('convertBtn');
 const status = document.getElementById('status');
+const dzHint = document.querySelector('.dz-hint');
+const modeButtons = document.querySelectorAll('.mode');
 
 let files = [];
 
+const MODES = {
+  'md-pdf':   { accept: '.md',   to: 'pdf',  ext: '.pdf',  hint: '.md · UTF-8 · несколько файлов' },
+  'docx-pdf': { accept: '.docx', to: 'pdf',  ext: '.pdf',  hint: '.docx · несколько файлов' },
+  'pdf-docx': { accept: '.pdf',  to: 'docx', ext: '.docx', hint: '.pdf · несколько файлов' },
+  'pdf-md':   { accept: '.pdf',  to: 'md',   ext: '.md',   hint: '.pdf · несколько файлов' },
+};
+
+let currentMode = MODES['md-pdf'];
+
+modeButtons.forEach(btn => {
+  btn.addEventListener('click', () => {
+    modeButtons.forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    currentMode = MODES[btn.dataset.mode];
+    fileInput.accept = currentMode.accept;
+    dzHint.textContent = currentMode.hint;
+    files = [];
+    render();
+    status.textContent = '';
+    status.className = 'status';
+  });
+});
+
 function formatSize(b) {
   if (b < 1024) return b + ' B';
-  return (b / 1024).toFixed(1) + ' KB';
+  if (b < 1024 * 1024) return (b / 1024).toFixed(1) + ' KB';
+  return (b / (1024 * 1024)).toFixed(1) + ' MB';
 }
 
 function render() {
@@ -403,8 +601,9 @@ function render() {
 }
 
 function addFiles(list) {
+  const ext = currentMode.accept;
   for (const f of list) {
-    if (f.name.toLowerCase().endsWith('.md') && !files.some(x => x.name === f.name)) {
+    if (f.name.toLowerCase().endsWith(ext) && !files.some(x => x.name === f.name)) {
       files.push(f);
     }
   }
@@ -439,13 +638,13 @@ convertBtn.addEventListener('click', async () => {
     try {
       const fd = new FormData();
       fd.append('file', f);
-      const res = await fetch('/convert', { method: 'POST', body: fd });
+      const res = await fetch(`/convert?to=${currentMode.to}`, { method: 'POST', body: fd });
       if (!res.ok) throw new Error(await res.text());
       const blob = await res.blob();
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = f.name.replace(/\.md$/i, '.pdf');
+      a.download = f.name.replace(/\.[^.]+$/i, currentMode.ext);
       document.body.appendChild(a);
       a.click();
       a.remove();
@@ -459,7 +658,7 @@ convertBtn.addEventListener('click', async () => {
 
   if (fail === 0) {
     status.className = 'status ok';
-    status.textContent = `✓ Готово — ${ok} PDF скачано`;
+    status.textContent = `✓ Готово — ${ok} файл(ов) скачано`;
   } else {
     status.className = 'status err';
     status.textContent = `${ok} скачано, ${fail} с ошибкой`;
