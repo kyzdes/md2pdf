@@ -1,4 +1,6 @@
 import io
+import re
+
 import markdown
 import mammoth
 import fitz  # PyMuPDF
@@ -6,9 +8,12 @@ from docx import Document
 from docx.shared import Pt, RGBColor
 from fastapi import FastAPI, UploadFile, File, HTTPException, Query
 from fastapi.responses import HTMLResponse, Response
-from weasyprint import HTML
+from weasyprint import HTML, default_url_fetcher
 
 app = FastAPI(title="md2pdf")
+
+MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB
+ALLOWED_TARGETS = frozenset({"pdf", "docx", "md"})
 
 CSS = """
 @page {
@@ -103,6 +108,61 @@ blockquote {
 """
 
 
+# ── helpers ──────────────────────────────────────────────
+
+_FLAG_BOLD = 16
+_FLAG_ITALIC = 2
+
+MEDIA_TYPES = {
+    "pdf": "application/pdf",
+    "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "md": "text/markdown; charset=utf-8",
+}
+
+
+def _safe_url_fetcher(url):
+    """Allow only data-URIs; block external requests to prevent SSRF."""
+    if url.startswith("data:"):
+        return default_url_fetcher(url)
+    raise ValueError("External URL fetching is disabled")
+
+
+def _html_to_pdf(html_body: str) -> bytes:
+    """Wrap HTML body in a styled document and render to PDF."""
+    page = (
+        '<!DOCTYPE html><html lang="ru"><head><meta charset="utf-8">'
+        f"<style>{CSS}</style></head><body>{html_body}</body></html>"
+    )
+    return HTML(string=page, url_fetcher=_safe_url_fetcher).write_pdf()
+
+
+def _heading_level(max_size: float, is_bold: bool) -> int:
+    """Classify a PDF text line as heading (1-3) or body (0) by font metrics."""
+    if max_size >= 18:
+        return 1
+    if max_size >= 14 and is_bold:
+        return 2
+    if max_size >= 12 and is_bold:
+        return 3
+    return 0
+
+
+def _safe_filename(raw: str) -> str:
+    """Sanitize a user-supplied filename for Content-Disposition."""
+    name = raw.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+    name = re.sub(r'[\x00-\x1f"\\]', "", name)
+    return name or "converted"
+
+
+def _attachment(data: bytes, base_name: str, ext: str) -> Response:
+    safe_name = _safe_filename(base_name) + "." + ext
+    return Response(
+        content=data,
+        media_type=MEDIA_TYPES[ext],
+        headers={"Content-Disposition": f'attachment; filename="{safe_name}"'},
+    )
+
+
 # ── conversion functions ──────────────────────────────────
 
 def md_to_pdf_bytes(md_text: str) -> bytes:
@@ -111,74 +171,58 @@ def md_to_pdf_bytes(md_text: str) -> bytes:
         extensions=["tables", "fenced_code", "nl2br", "sane_lists", "smarty"],
     )
     html_body = html_body.replace("[ ]", "\u2610").replace("[x]", "\u2611")
-
-    full = f"""<!DOCTYPE html>
-<html lang="ru">
-<head><meta charset="utf-8"><style>{CSS}</style></head>
-<body>{html_body}</body></html>"""
-
-    return HTML(string=full).write_pdf()
+    return _html_to_pdf(html_body)
 
 
 def docx_to_pdf_bytes(docx_bytes: bytes) -> bytes:
     result = mammoth.convert_to_html(io.BytesIO(docx_bytes))
-    html_body = result.value
-
-    full = f"""<!DOCTYPE html>
-<html lang="ru">
-<head><meta charset="utf-8"><style>{CSS}</style></head>
-<body>{html_body}</body></html>"""
-
-    return HTML(string=full).write_pdf()
+    return _html_to_pdf(result.value)
 
 
 def pdf_to_docx_bytes(pdf_bytes: bytes) -> bytes:
-    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
     word_doc = Document()
 
-    for page_num in range(len(doc)):
-        page = doc[page_num]
-        blocks = page.get_text("dict", flags=fitz.TEXT_PRESERVE_WHITESPACE)["blocks"]
+    with fitz.open(stream=pdf_bytes, filetype="pdf") as doc:
+        for page_num in range(len(doc)):
+            page = doc[page_num]
+            blocks = page.get_text("dict", flags=fitz.TEXT_PRESERVE_WHITESPACE)["blocks"]
 
-        for block in blocks:
-            if block["type"] != 0:
-                continue
-            for line in block["lines"]:
-                spans = line["spans"]
-                if not spans:
+            for block in blocks:
+                if block["type"] != 0:
                     continue
-                text = "".join(s["text"] for s in spans).strip()
-                if not text:
-                    continue
+                for line in block["lines"]:
+                    spans = line["spans"]
+                    if not spans:
+                        continue
+                    text = "".join(s["text"] for s in spans).strip()
+                    if not text:
+                        continue
 
-                max_size = max(s["size"] for s in spans)
-                is_bold = all(s["flags"] & 16 for s in spans)
+                    max_size = max(s["size"] for s in spans)
+                    is_bold = all(s["flags"] & _FLAG_BOLD for s in spans)
+                    level = _heading_level(max_size, is_bold)
 
-                if max_size >= 18:
-                    word_doc.add_heading(text, level=1)
-                elif max_size >= 14 and is_bold:
-                    word_doc.add_heading(text, level=2)
-                elif max_size >= 12 and is_bold:
-                    word_doc.add_heading(text, level=3)
-                else:
-                    p = word_doc.add_paragraph()
-                    for span in spans:
-                        run = p.add_run(span["text"])
-                        run.font.size = Pt(span["size"] * 0.75)
-                        if span["flags"] & 16:
-                            run.bold = True
-                        if span["flags"] & 2:
-                            run.italic = True
-                        color = span.get("color", 0)
-                        if color and color != 0:
-                            r = (color >> 16) & 0xFF
-                            g = (color >> 8) & 0xFF
-                            b = color & 0xFF
-                            if (r, g, b) != (0, 0, 0):
-                                run.font.color.rgb = RGBColor(r, g, b)
+                    if level:
+                        word_doc.add_heading(text, level=level)
+                    else:
+                        p = word_doc.add_paragraph()
+                        for span in spans:
+                            run = p.add_run(span["text"])
+                            run.font.size = Pt(span["size"] * 0.75)
+                            if span["flags"] & _FLAG_BOLD:
+                                run.bold = True
+                            if span["flags"] & _FLAG_ITALIC:
+                                run.italic = True
+                            color = span.get("color", 0)
+                            if color:
+                                r = (color >> 16) & 0xFF
+                                g = (color >> 8) & 0xFF
+                                b = color & 0xFF
+                                if (r, g, b) != (0, 0, 0):
+                                    run.font.color.rgb = RGBColor(r, g, b)
 
-        if page_num < len(doc) - 1:
-            word_doc.add_page_break()
+            if page_num < len(doc) - 1:
+                word_doc.add_page_break()
 
     buf = io.BytesIO()
     word_doc.save(buf)
@@ -186,39 +230,36 @@ def pdf_to_docx_bytes(pdf_bytes: bytes) -> bytes:
 
 
 def pdf_to_md_text(pdf_bytes: bytes) -> str:
-    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
     md_parts = []
 
-    for page in doc:
-        blocks = page.get_text("dict", flags=fitz.TEXT_PRESERVE_WHITESPACE)["blocks"]
-        page_lines = []
+    with fitz.open(stream=pdf_bytes, filetype="pdf") as doc:
+        for page in doc:
+            blocks = page.get_text("dict", flags=fitz.TEXT_PRESERVE_WHITESPACE)["blocks"]
+            page_lines = []
 
-        for block in blocks:
-            if block["type"] != 0:
-                continue
-            for line in block["lines"]:
-                spans = line["spans"]
-                if not spans:
+            for block in blocks:
+                if block["type"] != 0:
                     continue
-                text = "".join(s["text"] for s in spans).strip()
-                if not text:
-                    continue
+                for line in block["lines"]:
+                    spans = line["spans"]
+                    if not spans:
+                        continue
+                    text = "".join(s["text"] for s in spans).strip()
+                    if not text:
+                        continue
 
-                max_size = max(s["size"] for s in spans)
-                is_bold = all(s["flags"] & 16 for s in spans)
+                    max_size = max(s["size"] for s in spans)
+                    is_bold = all(s["flags"] & _FLAG_BOLD for s in spans)
+                    level = _heading_level(max_size, is_bold)
 
-                if max_size >= 18:
-                    page_lines.append(f"# {text}")
-                elif max_size >= 14 and is_bold:
-                    page_lines.append(f"## {text}")
-                elif max_size >= 12 and is_bold:
-                    page_lines.append(f"### {text}")
-                elif is_bold:
-                    page_lines.append(f"**{text}**")
-                else:
-                    page_lines.append(text)
+                    if level:
+                        page_lines.append(f"{'#' * level} {text}")
+                    elif is_bold:
+                        page_lines.append(f"**{text}**")
+                    else:
+                        page_lines.append(text)
 
-        md_parts.append("\n\n".join(page_lines))
+            md_parts.append("\n\n".join(page_lines))
 
     return "\n\n---\n\n".join(md_parts)
 
@@ -232,8 +273,14 @@ async def index():
 
 @app.post("/convert")
 async def convert(file: UploadFile = File(...), to: str = Query("pdf")):
-    fname = file.filename.lower()
+    if to not in ALLOWED_TARGETS:
+        raise HTTPException(400, f"Invalid target format: {to}")
+
     content = await file.read()
+    if len(content) > MAX_UPLOAD_BYTES:
+        raise HTTPException(413, "File too large (max 50 MB)")
+
+    fname = file.filename.lower()
     base_name = file.filename.rsplit(".", 1)[0]
 
     if fname.endswith(".md") and to == "pdf":
@@ -241,36 +288,17 @@ async def convert(file: UploadFile = File(...), to: str = Query("pdf")):
             md_text = content.decode("utf-8")
         except UnicodeDecodeError:
             raise HTTPException(400, "File must be UTF-8 encoded")
-        pdf = md_to_pdf_bytes(md_text)
-        return Response(
-            content=pdf,
-            media_type="application/pdf",
-            headers={"Content-Disposition": f'attachment; filename="{base_name}.pdf"'},
-        )
+        return _attachment(md_to_pdf_bytes(md_text), base_name, "pdf")
 
     if fname.endswith(".docx") and to == "pdf":
-        pdf = docx_to_pdf_bytes(content)
-        return Response(
-            content=pdf,
-            media_type="application/pdf",
-            headers={"Content-Disposition": f'attachment; filename="{base_name}.pdf"'},
-        )
+        return _attachment(docx_to_pdf_bytes(content), base_name, "pdf")
 
     if fname.endswith(".pdf") and to == "docx":
-        docx = pdf_to_docx_bytes(content)
-        return Response(
-            content=docx,
-            media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            headers={"Content-Disposition": f'attachment; filename="{base_name}.docx"'},
-        )
+        return _attachment(pdf_to_docx_bytes(content), base_name, "docx")
 
     if fname.endswith(".pdf") and to == "md":
         md = pdf_to_md_text(content)
-        return Response(
-            content=md.encode("utf-8"),
-            media_type="text/markdown; charset=utf-8",
-            headers={"Content-Disposition": f'attachment; filename="{base_name}.md"'},
-        )
+        return _attachment(md.encode("utf-8"), base_name, "md")
 
     raise HTTPException(400, f"Unsupported conversion: .{fname.rsplit('.', 1)[-1]} \u2192 .{to}")
 
@@ -578,6 +606,10 @@ modeButtons.forEach(btn => {
   });
 });
 
+function esc(s) {
+  return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+
 function formatSize(b) {
   if (b < 1024) return b + ' B';
   if (b < 1024 * 1024) return (b / 1024).toFixed(1) + ' KB';
@@ -590,7 +622,7 @@ function render() {
     const row = document.createElement('div');
     row.className = 'file-row';
     row.innerHTML = `
-      <span class="name">${f.name}</span>
+      <span class="name">${esc(f.name)}</span>
       <span class="size">${formatSize(f.size)}</span>
       <button class="remove" data-i="${i}" title="Удалить">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
